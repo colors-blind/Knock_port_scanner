@@ -84,10 +84,14 @@ struct port_result {
     char status_str[32];              // 状态字符串
 };
 
+// 前置声明
+struct scan_context;
+
 // 线程工作参数 (每个线程一份)
 struct thread_worker {
     int thread_id;                    // 线程ID
     pthread_t tid;                    // pthread 线程句柄
+    struct scan_context *ctx;         // 指向全局扫描上下文 (避免全局变量)
     
     // 每个线程独立的网络上下文
     pcap_t *p;                        // pcap捕获句柄
@@ -98,8 +102,10 @@ struct thread_worker {
     
     // 扫描配置
     char *device;                     // 网络设备
-    uint32_t src_ip;                  // 源IP
-    uint32_t dst_ip;                  // 目标IP
+    uint32_t src_ip;                  // 源IP (网络字节序)
+    uint32_t dst_ip;                  // 目标IP (网络字节序)
+    char src_ip_str[INET_ADDRSTRLEN]; // 源IP字符串 (点分十进制)
+    char dst_ip_str[INET_ADDRSTRLEN]; // 目标IP字符串 (点分十进制)
     uint16_t src_port_base;           // 源端口基址
     uint8_t scan_type;                // 扫描类型
     uint8_t scan_subtype;             // TCP扫描子类型

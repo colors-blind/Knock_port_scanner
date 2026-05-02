@@ -411,12 +411,28 @@ void knock(struct knock_pack *kp) {
 
     printf("Starting %d threads...\n\n", ctx->num_threads);
 
+    // 预先转换 IP 地址为字符串 (使用线程安全的 inet_ntop)
+    // 注意: src_ip 和 dst_ip 已经是网络字节序 (uint32_t = in_addr.s_addr)
+    char src_ip_str[INET_ADDRSTRLEN];
+    char dst_ip_str[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &kp->src_ip, src_ip_str, sizeof(src_ip_str)) == NULL) {
+        strncpy(src_ip_str, "127.0.0.1", sizeof(src_ip_str) - 1);
+    }
+    if (inet_ntop(AF_INET, &kp->dst_ip, dst_ip_str, sizeof(dst_ip_str)) == NULL) {
+        strncpy(dst_ip_str, "127.0.0.1", sizeof(dst_ip_str) - 1);
+    }
+
     // 创建工作线程
     for (i = 0; i < ctx->num_threads; i++) {
         ctx->workers[i].thread_id = i;
+        ctx->workers[i].ctx = ctx;                    // 设置上下文指针，不使用全局变量
         ctx->workers[i].device = kp->device;
         ctx->workers[i].src_ip = kp->src_ip;
         ctx->workers[i].dst_ip = kp->dst_ip;
+        strncpy(ctx->workers[i].src_ip_str, src_ip_str, INET_ADDRSTRLEN - 1);
+        strncpy(ctx->workers[i].dst_ip_str, dst_ip_str, INET_ADDRSTRLEN - 1);
+        ctx->workers[i].src_ip_str[INET_ADDRSTRLEN - 1] = '\0';
+        ctx->workers[i].dst_ip_str[INET_ADDRSTRLEN - 1] = '\0';
         ctx->workers[i].src_port_base = (uint16_t)(SOURCE_PORT_BASE + i * 100);
         ctx->workers[i].scan_type = kp->scan_type;
         ctx->workers[i].scan_subtype = kp->scan_subtype;
@@ -455,9 +471,15 @@ void knock(struct knock_pack *kp) {
 // 工作线程主函数
 static void *worker_thread(void *arg) {
     struct thread_worker *worker = (struct thread_worker *)arg;
-    struct scan_context *ctx = g_current_ctx;
+    struct scan_context *ctx = worker->ctx;  // 使用传入的上下文指针，不依赖全局变量
     uint16_t port;
     int status;
+
+    // 安全检查：确保上下文有效
+    if (ctx == NULL) {
+        fprintf(stderr, "Thread %d: NULL context\n", worker->thread_id);
+        return NULL;
+    }
 
     // 初始化本线程的网络上下文
     if (init_worker_context(worker) != 0) {
@@ -669,6 +691,7 @@ static int send_probe_packet(struct thread_worker *worker) {
 static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
         uint16_t src_port) {
     uint16_t ip_hl;
+    uint32_t pkt_len;
     time_t start;
     struct libnet_ipv4_hdr *ip;
     struct libnet_tcp_hdr *tcp;
@@ -679,32 +702,42 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
     int ret;
     char filter_str[256];
     struct bpf_program bpf_filter;
-    bpf_u_int32 netmask;
+    bpf_u_int32 net, netmask;
+    struct scan_context *ctx = worker->ctx;
+
+    // 安全检查
+    if (ctx == NULL) {
+        return PORT_CLOSED_TIMEDOUT;
+    }
 
     // 编译并设置BPF过滤器，只捕获与本次扫描相关的包
-    // 注意: 在多线程环境下，如果不设置过滤器，可能捕获到其他线程的响应
+    // 使用预转换的IP字符串，避免 libnet_addr2name4() 的问题
     if (worker->scan_type == SCAN_TCP) {
         // 过滤: 来自目标IP，且TCP源端口=我们扫描的端口，或ICMP错误
         snprintf(filter_str, sizeof(filter_str),
                 "(tcp and src host %s and tcp src port %d and tcp dst port %d) "
                 "or (icmp and dst host %s)",
-                libnet_addr2name4(worker->dst_ip, LIBNET_DONT_RESOLVE),
+                worker->dst_ip_str,
                 dst_port, src_port,
-                libnet_addr2name4(worker->src_ip, LIBNET_DONT_RESOLVE));
+                worker->src_ip_str);
     } else {
         // UDP扫描: 主要看ICMP端口不可达
         snprintf(filter_str, sizeof(filter_str),
                 "(icmp and dst host %s)",
-                libnet_addr2name4(worker->src_ip, LIBNET_DONT_RESOLVE));
+                worker->src_ip_str);
     }
 
     // 获取网络掩码用于编译过滤器
-    if (pcap_lookupnet(worker->device, NULL, &netmask, worker->errbuf) == -1) {
+    // 注意: pcap_lookupnet 需要两个非空指针 (net 和 netmask)
+    if (pcap_lookupnet(worker->device, &net, &netmask, worker->errbuf) == -1) {
+        // 如果失败，使用默认值 0 (表示网络掩码未知)
         netmask = 0;
     }
 
+    // 编译并设置过滤器
     if (pcap_compile(worker->p, &bpf_filter, filter_str, 1, netmask) == -1) {
         // 过滤器编译失败，继续使用不过滤的方式
+        // 这可能导致捕获到其他线程的响应，但至少不会崩溃
     } else {
         if (pcap_setfilter(worker->p, &bpf_filter) == -1) {
             // 设置失败，忽略
@@ -714,7 +747,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
 
     // 循环捕获
     for (start = time(NULL); (time(NULL) - start) < worker->timeout;) {
-        if (g_stop_flag || g_current_ctx->stop) {
+        if (g_stop_flag || ctx->stop) {
             break;
         }
 
@@ -723,15 +756,43 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
             continue;
         }
 
+        // ============================================
+        // 重要: 添加数据包长度检查，避免越界访问
+        // ============================================
+        pkt_len = pkthdr->caplen;
+
+        // 至少需要以太网头 (14字节) + IP头 (最小20字节)
+        if (pkt_len < 14 + 20) {
+            continue;
+        }
+
         // 跳过以太网头 (14字节)
         ip = (struct libnet_ipv4_hdr *)(pkt_data + 14);
+
+        // 验证 IP 头长度字段 (ip_hl 是 4 位，表示 32-bit 字的数量)
+        // 最小值为 5 (5*4=20 字节)，最大值为 15 (15*4=60 字节)
+        if (ip->ip_hl < 5 || ip->ip_hl > 15) {
+            continue;
+        }
         ip_hl = (uint16_t)(ip->ip_hl << 2);
 
+        // 检查是否有足够的数据包含 IP 头
+        if (pkt_len < 14 + ip_hl) {
+            continue;
+        }
+
+        // 根据协议类型处理
         switch (ip->ip_p) {
         case IPPROTO_TCP:
             if (worker->scan_type != SCAN_TCP) {
                 continue;
             }
+
+            // 检查是否有足够的数据包含 TCP 头 (最小 20 字节)
+            if (pkt_len < 14 + ip_hl + 20) {
+                continue;
+            }
+
             tcp = (struct libnet_tcp_hdr *)(pkt_data + 14 + ip_hl);
 
             // 检查是否是对我们的响应
@@ -750,6 +811,12 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
             continue;
 
         case IPPROTO_ICMP:
+            // 检查是否有足够的数据包含 ICMP 不可达头
+            // ICMP不可达 = 8字节头 + 原始IP头(至少20字节) + 原始UDP头(8字节)
+            if (pkt_len < 14 + ip_hl + 8 + 20 + 8) {
+                continue;
+            }
+
             icmp = (struct libnet_icmpv4_hdr *)(pkt_data + 14 + ip_hl);
 
             // 只关心端口不可达
@@ -759,15 +826,27 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
             }
 
             // ICMP不可达中包含原始IP头和UDP头
-            // 跳过: 以太网 + 外层IP + ICMP不可达头
-            ip = (struct libnet_ipv4_hdr *)(pkt_data + 14 + ip_hl +
-                    LIBNET_ICMPV4_UNREACH_H);
+            // 跳过: 以太网 + 外层IP + ICMP不可达头 (8字节)
+            uint16_t inner_offset = (uint16_t)(14 + ip_hl + LIBNET_ICMPV4_UNREACH_H);
 
-            // 再跳内层IP头
-            udp = (struct libnet_udp_hdr *)(pkt_data + 14 + ip_hl +
-                    LIBNET_ICMPV4_UNREACH_H + LIBNET_IPV4_H);
+            // 检查内层 IP 头
+            ip = (struct libnet_ipv4_hdr *)(pkt_data + inner_offset);
 
-            // 验证
+            // 验证内层 IP 头长度
+            if (ip->ip_hl < 5 || ip->ip_hl > 15) {
+                continue;
+            }
+            uint16_t inner_ip_hl = (uint16_t)(ip->ip_hl << 2);
+
+            // 检查是否有足够数据包含内层 UDP 头
+            if (pkt_len < inner_offset + inner_ip_hl + 8) {
+                continue;
+            }
+
+            // 内层 UDP 头
+            udp = (struct libnet_udp_hdr *)(pkt_data + inner_offset + inner_ip_hl);
+
+            // 验证这确实是我们发出的包
             if (ip->ip_src.s_addr == worker->src_ip &&
                 ip->ip_dst.s_addr == worker->dst_ip &&
                 ntohs(udp->uh_dport) == dst_port &&
