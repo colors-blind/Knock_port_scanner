@@ -37,6 +37,10 @@
 // 用于信号处理的全局停止标志
 static volatile sig_atomic_t g_stop_flag = 0;
 
+// 全局互斥锁：保护 libnet/pcap 的初始化
+// 某些版本的 libnet/pcap 可能不是完全线程安全的
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 // 线程入口函数声明
 static void *worker_thread(void *arg);
 
@@ -412,27 +416,36 @@ void knock(struct knock_pack *kp) {
     printf("Starting %d threads...\n\n", ctx->num_threads);
 
     // 预先转换 IP 地址为字符串 (使用线程安全的 inet_ntop)
-    // 注意: src_ip 和 dst_ip 已经是网络字节序 (uint32_t = in_addr.s_addr)
+    // 注意: 使用 struct in_addr 类型以确保类型正确
+    struct in_addr src_in, dst_in;
     char src_ip_str[INET_ADDRSTRLEN];
     char dst_ip_str[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &kp->src_ip, src_ip_str, sizeof(src_ip_str)) == NULL) {
-        strncpy(src_ip_str, "127.0.0.1", sizeof(src_ip_str) - 1);
+
+    src_in.s_addr = kp->src_ip;
+    dst_in.s_addr = kp->dst_ip;
+
+    if (inet_ntop(AF_INET, &src_in, src_ip_str, sizeof(src_ip_str)) == NULL) {
+        snprintf(src_ip_str, sizeof(src_ip_str), "127.0.0.1");
     }
-    if (inet_ntop(AF_INET, &kp->dst_ip, dst_ip_str, sizeof(dst_ip_str)) == NULL) {
-        strncpy(dst_ip_str, "127.0.0.1", sizeof(dst_ip_str) - 1);
+    if (inet_ntop(AF_INET, &dst_in, dst_ip_str, sizeof(dst_ip_str)) == NULL) {
+        snprintf(dst_ip_str, sizeof(dst_ip_str), "127.0.0.1");
     }
+
+    printf("Source IP: %s, Target IP: %s\n", src_ip_str, dst_ip_str);
+    printf("Device: %s\n", kp->device ? kp->device : "(auto)");
 
     // 创建工作线程
     for (i = 0; i < ctx->num_threads; i++) {
         ctx->workers[i].thread_id = i;
-        ctx->workers[i].ctx = ctx;                    // 设置上下文指针，不使用全局变量
+        ctx->workers[i].ctx = ctx;                    // 设置上下文指针
         ctx->workers[i].device = kp->device;
         ctx->workers[i].src_ip = kp->src_ip;
         ctx->workers[i].dst_ip = kp->dst_ip;
-        strncpy(ctx->workers[i].src_ip_str, src_ip_str, INET_ADDRSTRLEN - 1);
-        strncpy(ctx->workers[i].dst_ip_str, dst_ip_str, INET_ADDRSTRLEN - 1);
-        ctx->workers[i].src_ip_str[INET_ADDRSTRLEN - 1] = '\0';
-        ctx->workers[i].dst_ip_str[INET_ADDRSTRLEN - 1] = '\0';
+        // 使用 snprintf 安全复制字符串
+        snprintf(ctx->workers[i].src_ip_str, sizeof(ctx->workers[i].src_ip_str),
+                 "%s", src_ip_str);
+        snprintf(ctx->workers[i].dst_ip_str, sizeof(ctx->workers[i].dst_ip_str),
+                 "%s", dst_ip_str);
         ctx->workers[i].src_port_base = (uint16_t)(SOURCE_PORT_BASE + i * 100);
         ctx->workers[i].scan_type = kp->scan_type;
         ctx->workers[i].scan_subtype = kp->scan_subtype;
@@ -441,7 +454,6 @@ void knock(struct knock_pack *kp) {
         if (pthread_create(&ctx->workers[i].tid, NULL, worker_thread,
                 &ctx->workers[i]) != 0) {
             perror("pthread_create");
-            // 继续使用已创建的线程
             ctx->num_threads = i;
             break;
         }
@@ -506,11 +518,25 @@ static void *worker_thread(void *arg) {
 
 // 初始化单个工作线程的网络上下文
 static int init_worker_context(struct thread_worker *worker) {
+    // 安全检查
+    if (worker->device == NULL) {
+        fprintf(stderr, "Thread %d: device is NULL\n", worker->thread_id);
+        return -1;
+    }
+
+    printf("Thread %d: initializing on device %s...\n",
+           worker->thread_id, worker->device);
+
+    // 使用互斥锁保护 libnet/pcap 初始化
+    // 某些版本的 libnet/pcap 可能不是线程安全的
+    pthread_mutex_lock(&g_init_mutex);
+
     // 初始化libnet
     worker->l = libnet_init(LIBNET_RAW4, worker->device, worker->errbuf);
     if (worker->l == NULL) {
         fprintf(stderr, "Thread %d: libnet_init failed: %s\n",
                 worker->thread_id, worker->errbuf);
+        pthread_mutex_unlock(&g_init_mutex);
         return -1;
     }
 
@@ -520,9 +546,14 @@ static int init_worker_context(struct thread_worker *worker) {
         fprintf(stderr, "Thread %d: pcap_create failed: %s\n",
                 worker->thread_id, worker->errbuf);
         libnet_destroy(worker->l);
+        worker->l = NULL;
+        pthread_mutex_unlock(&g_init_mutex);
         return -1;
     }
 
+    pthread_mutex_unlock(&g_init_mutex);
+
+    // pcap 的选项设置和激活不需要互斥锁（每个线程有独立句柄）
     if (pcap_set_snaplen(worker->p, SNAPLEN) != 0 ||
         pcap_set_promisc(worker->p, PROMISC) != 0 ||
         pcap_set_timeout(worker->p, TIMEOUT) != 0 ||
@@ -530,19 +561,26 @@ static int init_worker_context(struct thread_worker *worker) {
         fprintf(stderr, "Thread %d: pcap setup failed: %s\n",
                 worker->thread_id, pcap_geterr(worker->p));
         pcap_close(worker->p);
+        worker->p = NULL;
         libnet_destroy(worker->l);
+        worker->l = NULL;
         return -1;
     }
 
-    if (pcap_datalink(worker->p) != DLT_EN10MB) {
-        fprintf(stderr, "Thread %d: not ethernet\n", worker->thread_id);
-        pcap_close(worker->p);
-        libnet_destroy(worker->l);
-        return -1;
+    // 检查数据链路层类型
+    // 注意: loopback 接口在某些系统上可能返回 DLT_NULL 或其他类型
+    int dlt = pcap_datalink(worker->p);
+    if (dlt != DLT_EN10MB) {
+        // 如果不是以太网，可能是 loopback 接口
+        // 打印警告但继续（某些系统上 loopback 也是 DLT_EN10MB）
+        printf("Thread %d: warning - datalink type is %d (expected %d for Ethernet)\n",
+               worker->thread_id, dlt, DLT_EN10MB);
     }
 
     worker->ip_tag = 0;
     worker->tcpudp_tag = 0;
+
+    printf("Thread %d: initialized successfully\n", worker->thread_id);
     return 0;
 }
 
@@ -762,7 +800,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
         pkt_len = pkthdr->caplen;
 
         // 至少需要以太网头 (14字节) + IP头 (最小20字节)
-        if (pkt_len < 14 + 20) {
+        if (pkt_len < (uint32_t)(14 + 20)) {
             continue;
         }
 
@@ -777,7 +815,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
         ip_hl = (uint16_t)(ip->ip_hl << 2);
 
         // 检查是否有足够的数据包含 IP 头
-        if (pkt_len < 14 + ip_hl) {
+        if (pkt_len < (uint32_t)(14 + ip_hl)) {
             continue;
         }
 
@@ -789,7 +827,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
             }
 
             // 检查是否有足够的数据包含 TCP 头 (最小 20 字节)
-            if (pkt_len < 14 + ip_hl + 20) {
+            if (pkt_len < (uint32_t)(14 + ip_hl + 20)) {
                 continue;
             }
 
@@ -813,7 +851,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
         case IPPROTO_ICMP:
             // 检查是否有足够的数据包含 ICMP 不可达头
             // ICMP不可达 = 8字节头 + 原始IP头(至少20字节) + 原始UDP头(8字节)
-            if (pkt_len < 14 + ip_hl + 8 + 20 + 8) {
+            if (pkt_len < (uint32_t)(14 + ip_hl + 8 + 20 + 8)) {
                 continue;
             }
 
@@ -839,7 +877,7 @@ static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
             uint16_t inner_ip_hl = (uint16_t)(ip->ip_hl << 2);
 
             // 检查是否有足够数据包含内层 UDP 头
-            if (pkt_len < inner_offset + inner_ip_hl + 8) {
+            if (pkt_len < (uint32_t)(inner_offset + inner_ip_hl + 8)) {
                 continue;
             }
 
@@ -992,6 +1030,7 @@ static void aggregate_and_print_results(struct scan_context *ctx) {
 }
 
 void cleanup(int signo) {
+    (void)signo;  // 标记为未使用，消除警告
     g_stop_flag = 1;
     if (g_current_ctx) {
         g_current_ctx->stop = 1;

@@ -10,7 +10,8 @@ srcdir		= .
 
 CC		= gcc
 # C99 标准 + 所有警告 + 调试信息 + 多线程支持
-CFLAGS		= -std=c99 -O2 -g -Wall -Wextra -pedantic -D_BSD_SOURCE -pthread
+# _DEFAULT_SOURCE 替代已弃用的 _BSD_SOURCE
+CFLAGS		= -std=c99 -O2 -g -Wall -Wextra -pedantic -D_DEFAULT_SOURCE -pthread
 # 某些发行版 libnet 头文件在 /usr/include/libnet 下
 # 如果编译找不到 libnet.h，可以取消下面这行的注释
 # CFLAGS		+= -I/usr/include/libnet
