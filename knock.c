@@ -7,6 +7,8 @@
  *  Copyright (c) 2002 Mike D. Schiffman <mike@infonexus.com>
  *  All rights reserved.
  *
+ *  更新: 多线程优化版本
+ *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
  * are met:
@@ -32,7 +34,48 @@
 
 #include "./knock.h"
 
-static volatile sig_atomic_t loop = 1;
+// 用于信号处理的全局停止标志
+static volatile sig_atomic_t g_stop_flag = 0;
+
+// 线程入口函数声明
+static void *worker_thread(void *arg);
+
+// 初始化单个工作线程的网络上下文
+static int init_worker_context(struct thread_worker *worker);
+
+// 清理工作线程的网络上下文
+static void cleanup_worker_context(struct thread_worker *worker);
+
+// 从任务队列获取下一个端口
+static int get_next_port(struct scan_context *ctx, uint16_t *port);
+
+// 单个端口扫描 (工作线程调用)
+static int scan_single_port(struct thread_worker *worker, uint16_t port);
+
+// 构造探测包
+static int build_probe_packet(struct thread_worker *worker, uint16_t port);
+
+// 发送数据包
+static int send_probe_packet(struct thread_worker *worker);
+
+// 捕获响应并判断端口状态
+static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
+        uint16_t src_port);
+
+// 记录扫描结果
+static void record_result(struct scan_context *ctx, uint16_t port, int status);
+
+// 聚合并输出最终结果
+static void aggregate_and_print_results(struct scan_context *ctx);
+
+// 获取状态字符串
+static const char *status_to_string(int status);
+
+// 比较函数用于 qsort
+static int compare_results(const void *a, const void *b);
+
+// 全局变量指向当前扫描上下文 (用于信号处理)
+static struct scan_context *g_current_ctx = NULL;
 
 int main(int argc, char **argv) {
     int c;
@@ -41,8 +84,9 @@ int main(int argc, char **argv) {
     char *device;
     struct knock_pack *kp;
     char errbuf[LIBNET_ERRBUF_SIZE], host[512], p_list[100];
+    int num_threads = DEFAULT_THREADS;
 
-    printf("Knock 1.0 [TCP / UDP port scanning tool]\n");
+    printf("Knock 2.0 [TCP / UDP port scanning tool - Multi-threaded]\n");
 
     to = 0;
     flags = 0;
@@ -52,7 +96,7 @@ int main(int argc, char **argv) {
     memset(host, 0, sizeof(host));
 
     // 解析命令行参数
-    while ((c = getopt(argc, argv, "hi:T:t:u")) != EOF) {
+    while ((c = getopt(argc, argv, "hi:T:t:uN:")) != EOF) {
         switch (c) {
         case 'h':
             usage(argv[0]);
@@ -82,6 +126,11 @@ int main(int argc, char **argv) {
         case 'u':
             scan_type = SCAN_UDP;
             break;
+        case 'N':
+            num_threads = atoi(optarg);
+            if (num_threads < 1) num_threads = 1;
+            if (num_threads > MAX_THREADS) num_threads = MAX_THREADS;
+            break;
         default:
             usage(argv[0]);
             exit(EXIT_FAILURE);
@@ -100,15 +149,17 @@ int main(int argc, char **argv) {
         strncpy(p_list, argv[optind + 1], sizeof(p_list) - 1);
     }
 
-    // 初始化knock，这里会启动libpcap和libnet
+    // 初始化knock
     kp = knock_init(device, flags, host, scan_type, scan_subtype, to,
             p_list, errbuf);
     if (kp == NULL) {
         fprintf(stderr, "knock_init() failed: %s\n", errbuf);
-        goto done;
+        return EXIT_FAILURE;
     }
+    kp->num_threads = num_threads;
 
     // 输出扫描类型
+    printf("Threads: %d\n", num_threads);
     switch (scan_type) {
     case SCAN_UDP:
         printf("UDP");
@@ -116,7 +167,7 @@ int main(int argc, char **argv) {
     case SCAN_TCP:
         switch (scan_subtype) {
         case SCAN_TCP_SYN:
-            printf("TCP Half-open");
+            printf("TCP Half-open (SYN)");
             break;
         case SCAN_TCP_FIN:
             printf("TCP Stealth FIN");
@@ -128,16 +179,16 @@ int main(int argc, char **argv) {
         break;
     }
     printf("-based port scan\n");
-    printf("<ctrl-c> to quit\n");
+    printf("<ctrl-c> to quit\n\n");
 
-    // 开始端口扫描
+    // 开始端口扫描 (多线程)
     knock(kp);
 
-done:
-    if (kp) {
-        printf("%d %s open\n", kp->ports_open, kp->ports_open == 1 ?
-                "port" : "ports");
-    }
+    // 输出汇总
+    printf("\n--- Scan Summary ---\n");
+    printf("%d %s open\n", kp->ports_open, kp->ports_open == 1 ?
+            "port" : "ports");
+
     knock_destroy(kp);
     return EXIT_SUCCESS;
 }
@@ -147,8 +198,13 @@ struct knock_pack *knock_init(char *device, uint8_t flags, char *host,
         char *errbuf) {
     struct knock_pack *kp;
     pcap_if_t *alldevs;
+    libnet_t *temp_l;
+    libnet_plist_t *plist;
+    uint16_t bport, eport;
+    int total_ports = 0;
+    int i;
 
-    // 捕获中断信号，以便优雅退出
+    // 捕获中断信号
     if (catch_sig(SIGINT, cleanup) == -1) {
         snprintf(errbuf, PCAP_ERRBUF_SIZE, "can't catch SIGINT signal.\n");
         return NULL;
@@ -166,8 +222,7 @@ struct knock_pack *knock_init(char *device, uint8_t flags, char *host,
     kp->scan_subtype = scan_subtype;
     kp->to = to == 0 ? NETWORK_TIMEOUT : to;
 
-    // 如果未指定设备，使用pcap_findalldevs查找可用设备
-    // 注意: pcap_lookupdev已被弃用
+    // 如果未指定设备，使用pcap_findalldevs查找
     if (device == NULL) {
         if (pcap_findalldevs(&alldevs, errbuf) == -1) {
             free(kp);
@@ -178,124 +233,151 @@ struct knock_pack *knock_init(char *device, uint8_t flags, char *host,
             free(kp);
             return NULL;
         }
-        // 使用第一个找到的设备
         device = alldevs->name;
     }
-
-    // 使用新版pcap API: pcap_create + pcap_activate 替代 pcap_open_live
-    kp->p = pcap_create(device, errbuf);
-    if (kp->p == NULL) {
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 设置快照长度(捕获的最大字节数)
-    if (pcap_set_snaplen(kp->p, SNAPLEN) != 0) {
-        snprintf(errbuf, PCAP_ERRBUF_SIZE, "pcap_set_snaplen: %s\n",
-                pcap_geterr(kp->p));
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 设置混杂模式
-    if (pcap_set_promisc(kp->p, PROMISC) != 0) {
-        snprintf(errbuf, PCAP_ERRBUF_SIZE, "pcap_set_promisc: %s\n",
-                pcap_geterr(kp->p));
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 设置读超时
-    if (pcap_set_timeout(kp->p, TIMEOUT) != 0) {
-        snprintf(errbuf, PCAP_ERRBUF_SIZE, "pcap_set_timeout: %s\n",
-                pcap_geterr(kp->p));
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 激活捕获句柄
-    if (pcap_activate(kp->p) != 0) {
-        snprintf(errbuf, PCAP_ERRBUF_SIZE, "pcap_activate: %s\n",
-                pcap_geterr(kp->p));
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 确保是以太网数据链路层
-    if (pcap_datalink(kp->p) != DLT_EN10MB) {
-        snprintf(errbuf, PCAP_ERRBUF_SIZE, "Knock only works with ethernet.\n");
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 初始化libnet - 使用原始IPv4套接字
-    kp->l = libnet_init(LIBNET_RAW4, device, errbuf);
-    if (kp->l == NULL) {
-        pcap_close(kp->p);
-        if (alldevs) pcap_freealldevs(alldevs);
-        free(kp);
-        return NULL;
-    }
-
-    // 设备列表已不需要，释放之
+    // 保存设备名
+    kp->device = strdup(device);
     if (alldevs) {
         pcap_freealldevs(alldevs);
-        alldevs = NULL;
     }
 
-    // 获取本机IP地址
-    kp->src_ip = libnet_get_ipaddr4(kp->l);
+    // 临时初始化libnet以获取IP和解析端口
+    temp_l = libnet_init(LIBNET_RAW4, kp->device, errbuf);
+    if (temp_l == NULL) {
+        free(kp->device);
+        free(kp);
+        return NULL;
+    }
 
-    // 解析目标主机名/IP
-    if (!(kp->dst_ip = libnet_name2addr4(kp->l, host, LIBNET_RESOLVE))) {
+    // 获取本机IP
+    kp->src_ip = libnet_get_ipaddr4(temp_l);
+
+    // 解析目标主机
+    if (!(kp->dst_ip = libnet_name2addr4(temp_l, host, LIBNET_RESOLVE))) {
         snprintf(errbuf, PCAP_ERRBUF_SIZE, "libnet_name2addr4(): %s",
-                libnet_geterror(kp->l));
-        libnet_destroy(kp->l);
-        pcap_close(kp->p);
+                libnet_geterror(temp_l));
+        libnet_destroy(temp_l);
+        free(kp->device);
         free(kp);
         return NULL;
     }
 
-    // 初始化端口列表链
-    if (libnet_plist_chain_new(kp->l, &kp->plist, p_list) == -1) {
+    // 解析端口列表，统计端口总数
+    if (libnet_plist_chain_new(temp_l, &plist, p_list) == -1) {
         snprintf(errbuf, PCAP_ERRBUF_SIZE, "libnet_plist_chain_new(): %s",
-                libnet_geterror(kp->l));
-        libnet_destroy(kp->l);
-        pcap_close(kp->p);
+                libnet_geterror(temp_l));
+        libnet_destroy(temp_l);
+        free(kp->device);
         free(kp);
         return NULL;
     }
+
+    // 第一遍: 统计端口总数
+    while (libnet_plist_chain_next_pair(plist, &bport, &eport) > 0) {
+        if (bport > 0 && eport >= bport) {
+            total_ports += (eport - bport + 1);
+        }
+    }
+    libnet_plist_chain_free(plist);
+
+    // 分配扫描上下文
+    kp->scan_ctx = calloc(1, sizeof(struct scan_context));
+    if (kp->scan_ctx == NULL) {
+        snprintf(errbuf, PCAP_ERRBUF_SIZE, "malloc failed: %s", strerror(errno));
+        libnet_destroy(temp_l);
+        free(kp->device);
+        free(kp);
+        return NULL;
+    }
+
+    // 初始化互斥锁
+    pthread_mutex_init(&kp->scan_ctx->queue_mutex, NULL);
+    pthread_mutex_init(&kp->scan_ctx->result_mutex, NULL);
+
+    // 分配端口队列
+    kp->scan_ctx->port_queue = calloc(total_ports, sizeof(uint16_t));
+    if (kp->scan_ctx->port_queue == NULL) {
+        snprintf(errbuf, PCAP_ERRBUF_SIZE, "malloc queue failed: %s", strerror(errno));
+        pthread_mutex_destroy(&kp->scan_ctx->queue_mutex);
+        pthread_mutex_destroy(&kp->scan_ctx->result_mutex);
+        free(kp->scan_ctx);
+        libnet_destroy(temp_l);
+        free(kp->device);
+        free(kp);
+        return NULL;
+    }
+    kp->scan_ctx->queue_size = total_ports;
+    kp->scan_ctx->queue_head = 0;
+    kp->scan_ctx->queue_tail = 0;
+
+    // 重新解析端口列表，填充队列
+    if (libnet_plist_chain_new(temp_l, &plist, p_list) == -1) {
+        snprintf(errbuf, PCAP_ERRBUF_SIZE, "libnet_plist_chain_new(): %s",
+                libnet_geterror(temp_l));
+        free(kp->scan_ctx->port_queue);
+        pthread_mutex_destroy(&kp->scan_ctx->queue_mutex);
+        pthread_mutex_destroy(&kp->scan_ctx->result_mutex);
+        free(kp->scan_ctx);
+        libnet_destroy(temp_l);
+        free(kp->device);
+        free(kp);
+        return NULL;
+    }
+
+    // 第二遍: 填充端口队列
+    while (libnet_plist_chain_next_pair(plist, &bport, &eport) > 0) {
+        for (i = bport; i <= eport && i > 0; i++) {
+            if (kp->scan_ctx->queue_tail < total_ports) {
+                kp->scan_ctx->port_queue[kp->scan_ctx->queue_tail++] = (uint16_t)i;
+            }
+        }
+    }
+    libnet_plist_chain_free(plist);
+    libnet_destroy(temp_l);
+
+    // 初始化结果数组
+    for (i = 0; i < MAX_PORTS; i++) {
+        kp->scan_ctx->results[i].port = (uint16_t)i;
+        kp->scan_ctx->results[i].status = PORT_UNSCANNED;
+    }
+
+    // 设置全局上下文指针用于信号处理
+    g_current_ctx = kp->scan_ctx;
 
     return kp;
 }
 
 void knock_destroy(struct knock_pack *kp) {
-    if (kp) {
-        // 释放端口列表链
-        if (kp->plist) {
-            libnet_plist_chain_free(kp->plist);
-        }
-        // 关闭pcap捕获句柄
-        if (kp->p) {
-            pcap_close(kp->p);
-        }
-        // 销毁libnet上下文
-        if (kp->l) {
-            libnet_destroy(kp->l);
-        }
-        free(kp);
+    if (kp == NULL) {
+        return;
     }
+
+    if (kp->scan_ctx) {
+        if (kp->scan_ctx->port_queue) {
+            free(kp->scan_ctx->port_queue);
+        }
+        if (kp->scan_ctx->workers) {
+            free(kp->scan_ctx->workers);
+        }
+        pthread_mutex_destroy(&kp->scan_ctx->queue_mutex);
+        pthread_mutex_destroy(&kp->scan_ctx->result_mutex);
+        free(kp->scan_ctx);
+    }
+
+    if (kp->device) {
+        free(kp->device);
+    }
+
+    // 兼容旧字段
+    if (kp->p) {
+        pcap_close(kp->p);
+    }
+    if (kp->l) {
+        libnet_destroy(kp->l);
+    }
+
+    free(kp);
+    g_current_ctx = NULL;
 }
 
 int catch_sig(int signo, void (*handler)()) {
@@ -313,69 +395,194 @@ int catch_sig(int signo, void (*handler)()) {
 }
 
 void knock(struct knock_pack *kp) {
-    uint16_t bport, eport;
+    int i;
+    struct scan_context *ctx = kp->scan_ctx;
 
-    // 循环扫描直到用户按Ctrl-C或所有端口扫描完毕
-    for (; loop;) {
-        // 获取下一个端口范围
-        if (libnet_plist_chain_next_pair(kp->plist, &bport, &eport) < 1) {
-            // 扫描完成
-            loop = 0;
-            continue;
+    ctx->num_threads = kp->num_threads;
+    ctx->stop = 0;
+    g_stop_flag = 0;
+
+    // 分配工作线程结构
+    ctx->workers = calloc(ctx->num_threads, sizeof(struct thread_worker));
+    if (ctx->workers == NULL) {
+        fprintf(stderr, "Failed to allocate worker structures\n");
+        return;
+    }
+
+    printf("Starting %d threads...\n\n", ctx->num_threads);
+
+    // 创建工作线程
+    for (i = 0; i < ctx->num_threads; i++) {
+        ctx->workers[i].thread_id = i;
+        ctx->workers[i].device = kp->device;
+        ctx->workers[i].src_ip = kp->src_ip;
+        ctx->workers[i].dst_ip = kp->dst_ip;
+        ctx->workers[i].src_port_base = (uint16_t)(SOURCE_PORT_BASE + i * 100);
+        ctx->workers[i].scan_type = kp->scan_type;
+        ctx->workers[i].scan_subtype = kp->scan_subtype;
+        ctx->workers[i].timeout = kp->to;
+
+        if (pthread_create(&ctx->workers[i].tid, NULL, worker_thread,
+                &ctx->workers[i]) != 0) {
+            perror("pthread_create");
+            // 继续使用已创建的线程
+            ctx->num_threads = i;
+            break;
         }
+    }
 
-        // 扫描当前端口范围
-        while (!(bport > eport) && bport != 0 && loop) {
-            kp->port = bport++;
+    // 等待所有线程完成
+    for (i = 0; i < ctx->num_threads; i++) {
+        pthread_join(ctx->workers[i].tid, NULL);
+    }
 
-            // 构造端口扫描数据包
-            if (build_packet(kp) == -1) {
-                fprintf(stderr, "build_packet: %s", kp->errbuf);
-                continue;
-            }
+    // 聚合并输出结果
+    aggregate_and_print_results(ctx);
 
-            // 将数据包发送到网络
-            if (write_packet(kp) == -1) {
-                fprintf(stderr, "write_packet: %s", kp->errbuf);
-                continue;
-            }
-            fprintf(stderr, "port %d: ", kp->port);
-
-            // 监听响应并向用户报告端口状态
-            switch (receive_packet(kp)) {
-            case PORT_OPEN:
-                printf("open\n");
-                kp->ports_open++;
-                break;
-            case PORT_OPEN_TIMEDOUT:
-                printf("open? (timeout)\n");
-                kp->ports_open++;
-                break;
-            case PORT_CLOSED:
-                printf("closed\n");
-                break;
-            case PORT_CLOSED_TIMEDOUT:
-                printf("closed? (timeout)\n");
-                break;
-            }
+    // 统计开放端口
+    kp->ports_open = 0;
+    for (i = 0; i < MAX_PORTS; i++) {
+        if (ctx->results[i].status == PORT_OPEN ||
+            ctx->results[i].status == PORT_OPEN_TIMEDOUT) {
+            kp->ports_open++;
         }
+    }
+
+    free(ctx->workers);
+    ctx->workers = NULL;
+}
+
+// 工作线程主函数
+static void *worker_thread(void *arg) {
+    struct thread_worker *worker = (struct thread_worker *)arg;
+    struct scan_context *ctx = g_current_ctx;
+    uint16_t port;
+    int status;
+
+    // 初始化本线程的网络上下文
+    if (init_worker_context(worker) != 0) {
+        fprintf(stderr, "Thread %d: failed to initialize context\n",
+                worker->thread_id);
+        return NULL;
+    }
+
+    // 从任务队列获取端口并扫描
+    while (!ctx->stop && !g_stop_flag && get_next_port(ctx, &port) == 0) {
+        status = scan_single_port(worker, port);
+        record_result(ctx, port, status);
+
+        // 实时输出
+        pthread_mutex_lock(&ctx->result_mutex);
+        printf("port %d: %s\n", port, status_to_string(status));
+        pthread_mutex_unlock(&ctx->result_mutex);
+    }
+
+    // 清理
+    cleanup_worker_context(worker);
+    return NULL;
+}
+
+// 初始化单个工作线程的网络上下文
+static int init_worker_context(struct thread_worker *worker) {
+    // 初始化libnet
+    worker->l = libnet_init(LIBNET_RAW4, worker->device, worker->errbuf);
+    if (worker->l == NULL) {
+        fprintf(stderr, "Thread %d: libnet_init failed: %s\n",
+                worker->thread_id, worker->errbuf);
+        return -1;
+    }
+
+    // 初始化pcap
+    worker->p = pcap_create(worker->device, worker->errbuf);
+    if (worker->p == NULL) {
+        fprintf(stderr, "Thread %d: pcap_create failed: %s\n",
+                worker->thread_id, worker->errbuf);
+        libnet_destroy(worker->l);
+        return -1;
+    }
+
+    if (pcap_set_snaplen(worker->p, SNAPLEN) != 0 ||
+        pcap_set_promisc(worker->p, PROMISC) != 0 ||
+        pcap_set_timeout(worker->p, TIMEOUT) != 0 ||
+        pcap_activate(worker->p) != 0) {
+        fprintf(stderr, "Thread %d: pcap setup failed: %s\n",
+                worker->thread_id, pcap_geterr(worker->p));
+        pcap_close(worker->p);
+        libnet_destroy(worker->l);
+        return -1;
+    }
+
+    if (pcap_datalink(worker->p) != DLT_EN10MB) {
+        fprintf(stderr, "Thread %d: not ethernet\n", worker->thread_id);
+        pcap_close(worker->p);
+        libnet_destroy(worker->l);
+        return -1;
+    }
+
+    worker->ip_tag = 0;
+    worker->tcpudp_tag = 0;
+    return 0;
+}
+
+// 清理工作线程上下文
+static void cleanup_worker_context(struct thread_worker *worker) {
+    if (worker->p) {
+        pcap_close(worker->p);
+        worker->p = NULL;
+    }
+    if (worker->l) {
+        libnet_destroy(worker->l);
+        worker->l = NULL;
     }
 }
 
-int build_packet(struct knock_pack *kp) {
+// 从任务队列获取下一个端口
+static int get_next_port(struct scan_context *ctx, uint16_t *port) {
+    pthread_mutex_lock(&ctx->queue_mutex);
+    if (ctx->queue_head >= ctx->queue_tail) {
+        pthread_mutex_unlock(&ctx->queue_mutex);
+        return -1;
+    }
+    *port = ctx->port_queue[ctx->queue_head++];
+    pthread_mutex_unlock(&ctx->queue_mutex);
+    return 0;
+}
+
+// 扫描单个端口
+static int scan_single_port(struct thread_worker *worker, uint16_t port) {
+    uint16_t src_port;
+
+    // 使用线程特定的源端口，避免冲突
+    src_port = (uint16_t)(worker->src_port_base + (port % 100));
+
+    // 构造探测包
+    if (build_probe_packet(worker, port) == -1) {
+        return PORT_CLOSED_TIMEDOUT;
+    }
+
+    // 发送
+    if (send_probe_packet(worker) == -1) {
+        return PORT_CLOSED_TIMEDOUT;
+    }
+
+    // 捕获并分析响应
+    return capture_and_analyze(worker, port, src_port);
+}
+
+// 构造探测包
+static int build_probe_packet(struct thread_worker *worker, uint16_t dst_port) {
     uint8_t control = 0;
     uint16_t protocol;
     uint32_t packet_size;
+    uint16_t src_port;
 
-    // 计算数据包总大小并确定扫描类型
-    packet_size = LIBNET_IPV4_H + (kp->scan_type == SCAN_TCP ?
+    src_port = (uint16_t)(worker->src_port_base + (dst_port % 100));
+    packet_size = LIBNET_IPV4_H + (worker->scan_type == SCAN_TCP ?
             LIBNET_TCP_H : LIBNET_UDP_H);
-    protocol = kp->scan_type == SCAN_TCP ? IPPROTO_TCP : IPPROTO_UDP;
+    protocol = worker->scan_type == SCAN_TCP ? IPPROTO_TCP : IPPROTO_UDP;
 
-    switch (kp->scan_type) {
-    case SCAN_TCP:
-        // 设置TCP扫描标志位
-        switch (kp->scan_subtype) {
+    if (worker->scan_type == SCAN_TCP) {
+        switch (worker->scan_subtype) {
         case SCAN_TCP_SYN:
             control = TH_SYN;
             break;
@@ -387,85 +594,80 @@ int build_packet(struct knock_pack *kp) {
             break;
         }
 
-        // 构造TCP头部
-        // 注意: libnet使用ptag来复用已构建的数据包模板
-        kp->tcpudp = libnet_build_tcp(
-            SOURCE_PORT,                    // 源端口
-            kp->port,                       // 目标端口
+        worker->tcpudp_tag = libnet_build_tcp(
+            src_port,                       // 源端口
+            dst_port,                       // 目标端口
             0x00000bad,                     // 序列号
             0x0000bad0,                     // 确认号
             control,                        // 控制标志
             32767,                          // 窗口大小
-            0,                              // 校验和(0表示自动计算)
+            0,                              // 校验和(自动)
             0,                              // 紧急指针
-            LIBNET_TCP_H,                   // TCP包大小
+            LIBNET_TCP_H,                   // TCP头大小
             NULL,                           // 负载
             0,                              // 负载大小
-            kp->l,                          // libnet上下文
-            kp->tcpudp);                    // ptag(用于复用)
-        if (kp->tcpudp == -1) {
-            snprintf(kp->errbuf, sizeof(kp->errbuf),
-                    "Can't build TCP header: %s\n", libnet_geterror(kp->l));
+            worker->l,                      // libnet上下文
+            worker->tcpudp_tag);            // ptag
+        if (worker->tcpudp_tag == -1) {
+            snprintf(worker->errbuf, sizeof(worker->errbuf),
+                    "TCP build: %s\n", libnet_geterror(worker->l));
             return -1;
         }
-        break;
-
-    case SCAN_UDP:
-        // 构造UDP头部
-        kp->tcpudp = libnet_build_udp(
-            SOURCE_PORT,                    // 源端口
-            kp->port,                       // 目标端口
+    } else {
+        // UDP
+        worker->tcpudp_tag = libnet_build_udp(
+            src_port,                       // 源端口
+            dst_port,                       // 目标端口
             LIBNET_UDP_H,                   // 包大小
-            0,                              // 校验和(0表示自动计算)
+            0,                              // 校验和(自动)
             NULL,                           // 负载
             0,                              // 负载大小
-            kp->l,                          // libnet句柄
-            kp->tcpudp);                    // ptag
-        if (kp->tcpudp == -1) {
-            snprintf(kp->errbuf, sizeof(kp->errbuf),
-                    "Can't build UDP header: %s\n", libnet_geterror(kp->l));
+            worker->l,                      // libnet句柄
+            worker->tcpudp_tag);            // ptag
+        if (worker->tcpudp_tag == -1) {
+            snprintf(worker->errbuf, sizeof(worker->errbuf),
+                    "UDP build: %s\n", libnet_geterror(worker->l));
             return -1;
         }
-        break;
     }
 
-    // 构造IPv4头部
-    kp->ip = libnet_build_ipv4(
+    // 构造IP头
+    worker->ip_tag = libnet_build_ipv4(
         packet_size,                            // 总包大小
-        0,                                      // 服务类型
+        0,                                      // TOS
         242,                                    // 标识
-        0,                                      // 分片偏移
+        0,                                      // 分片
         64,                                     // TTL
-        protocol,                               // 传输层协议
-        0,                                      // 校验和(0表示自动计算)
-        kp->src_ip,                             // 源IP
-        kp->dst_ip,                             // 目标IP
+        protocol,                               // 协议
+        0,                                      // 校验和(自动)
+        worker->src_ip,                         // 源IP
+        worker->dst_ip,                         // 目标IP
         NULL,                                   // 负载
         0,                                      // 负载大小
-        kp->l,                                  // libnet句柄
-        kp->ip);                                // ptag
-    if (kp->ip == -1) {
-        snprintf(kp->errbuf, sizeof(kp->errbuf),
-                "Can't build IP header: %s\n", libnet_geterror(kp->l));
+        worker->l,                              // libnet句柄
+        worker->ip_tag);                        // ptag
+    if (worker->ip_tag == -1) {
+        snprintf(worker->errbuf, sizeof(worker->errbuf),
+                "IP build: %s\n", libnet_geterror(worker->l));
         return -1;
     }
 
-    return 1;
+    return 0;
 }
 
-int write_packet(struct knock_pack *kp) {
-    int c;
-
-    // 通过libnet发送构造好的数据包
-    c = libnet_write(kp->l);
-    if (c == -1) {
-        snprintf(kp->errbuf, sizeof(kp->errbuf), "libnet_write(): %s\n",
-                libnet_geterror(kp->l));
+// 发送探测包
+static int send_probe_packet(struct thread_worker *worker) {
+    int ret = libnet_write(worker->l);
+    if (ret == -1) {
+        snprintf(worker->errbuf, sizeof(worker->errbuf),
+                "libnet_write: %s\n", libnet_geterror(worker->l));
     }
-    return c;
+    return ret;
 }
 
-int receive_packet(struct knock_pack *kp) {
+// 捕获响应并分析
+static int capture_and_analyze(struct thread_worker *worker, uint16_t dst_port,
+        uint16_t src_port) {
     uint16_t ip_hl;
     time_t start;
     struct libnet_ipv4_hdr *ip;
@@ -475,53 +677,72 @@ int receive_packet(struct knock_pack *kp) {
     struct pcap_pkthdr *pkthdr;
     const uint8_t *pkt_data;
     int ret;
+    char filter_str[256];
+    struct bpf_program bpf_filter;
+    bpf_u_int32 netmask;
 
-    // 循环捕获数据包直到超时
-    for (start = time(NULL); (time(NULL) - start) < kp->to;) {
-        // 使用新版pcap_next_ex替代旧的pcap_next
-        ret = pcap_next_ex(kp->p, &pkthdr, &pkt_data);
-        if (ret == -1) {
-            // 发生错误
+    // 编译并设置BPF过滤器，只捕获与本次扫描相关的包
+    // 注意: 在多线程环境下，如果不设置过滤器，可能捕获到其他线程的响应
+    if (worker->scan_type == SCAN_TCP) {
+        // 过滤: 来自目标IP，且TCP源端口=我们扫描的端口，或ICMP错误
+        snprintf(filter_str, sizeof(filter_str),
+                "(tcp and src host %s and tcp src port %d and tcp dst port %d) "
+                "or (icmp and dst host %s)",
+                libnet_addr2name4(worker->dst_ip, LIBNET_DONT_RESOLVE),
+                dst_port, src_port,
+                libnet_addr2name4(worker->src_ip, LIBNET_DONT_RESOLVE));
+    } else {
+        // UDP扫描: 主要看ICMP端口不可达
+        snprintf(filter_str, sizeof(filter_str),
+                "(icmp and dst host %s)",
+                libnet_addr2name4(worker->src_ip, LIBNET_DONT_RESOLVE));
+    }
+
+    // 获取网络掩码用于编译过滤器
+    if (pcap_lookupnet(worker->device, NULL, &netmask, worker->errbuf) == -1) {
+        netmask = 0;
+    }
+
+    if (pcap_compile(worker->p, &bpf_filter, filter_str, 1, netmask) == -1) {
+        // 过滤器编译失败，继续使用不过滤的方式
+    } else {
+        if (pcap_setfilter(worker->p, &bpf_filter) == -1) {
+            // 设置失败，忽略
+        }
+        pcap_freecode(&bpf_filter);
+    }
+
+    // 循环捕获
+    for (start = time(NULL); (time(NULL) - start) < worker->timeout;) {
+        if (g_stop_flag || g_current_ctx->stop) {
+            break;
+        }
+
+        ret = pcap_next_ex(worker->p, &pkthdr, &pkt_data);
+        if (ret == -1 || ret == 0 || ret == -2) {
             continue;
         }
-        if (ret == 0) {
-            // 超时
-            continue;
-        }
-        if (ret == -2) {
-            // 从savefile读取完毕(这里不会发生)
-            continue;
-        }
 
-        // 保存捕获的数据包指针
-        kp->packet = pkt_data;
-
-        // 使用libnet定义的协议头结构，直接转换访问
-        // 跳过14字节以太网头
+        // 跳过以太网头 (14字节)
         ip = (struct libnet_ipv4_hdr *)(pkt_data + 14);
-        ip_hl = ip->ip_hl << 2;
+        ip_hl = (uint16_t)(ip->ip_hl << 2);
 
         switch (ip->ip_p) {
         case IPPROTO_TCP:
-            // 如果不是TCP扫描，跳过此包
-            if (kp->scan_type != SCAN_TCP) {
+            if (worker->scan_type != SCAN_TCP) {
                 continue;
             }
-
-            // 解析TCP头
             tcp = (struct libnet_tcp_hdr *)(pkt_data + 14 + ip_hl);
 
-            // 检查是否是对我们扫描的响应
-            if (ip->ip_src.s_addr == kp->dst_ip &&
-                ip->ip_dst.s_addr == kp->src_ip &&
-                ntohs(tcp->th_sport) == kp->port &&
-                ntohs(tcp->th_dport) == SOURCE_PORT) {
+            // 检查是否是对我们的响应
+            if (ip->ip_src.s_addr == worker->dst_ip &&
+                ip->ip_dst.s_addr == worker->src_ip &&
+                ntohs(tcp->th_sport) == dst_port &&
+                ntohs(tcp->th_dport) == src_port) {
 
-                // 收到SYN-ACK表示端口开放
                 if ((tcp->th_flags & TH_SYN) && (tcp->th_flags & TH_ACK)) {
                     return PORT_OPEN;
                 }
-                // 收到RST表示端口关闭
                 if (tcp->th_flags & TH_RST) {
                     return PORT_CLOSED;
                 }
@@ -529,80 +750,217 @@ int receive_packet(struct knock_pack *kp) {
             continue;
 
         case IPPROTO_ICMP:
-            // 如果不是UDP扫描，跳过此包
-            if (kp->scan_type != SCAN_UDP) {
-                continue;
-            }
-
-            // 解析ICMP头
             icmp = (struct libnet_icmpv4_hdr *)(pkt_data + 14 + ip_hl);
 
-            // 检查是否是端口不可达消息
+            // 只关心端口不可达
             if (icmp->icmp_type != ICMP_UNREACH ||
                 icmp->icmp_code != ICMP_UNREACH_PORT) {
-                // 不是对我们UDP包的终端响应
                 continue;
             }
 
-            // ICMP不可达消息中包含原始IP头和UDP头
-            // 跳过: 以太网头 + 外层IP头 + ICMP不可达头
+            // ICMP不可达中包含原始IP头和UDP头
+            // 跳过: 以太网 + 外层IP + ICMP不可达头
             ip = (struct libnet_ipv4_hdr *)(pkt_data + 14 + ip_hl +
                     LIBNET_ICMPV4_UNREACH_H);
 
-            // 再跳过内层IP头，到达原始UDP头
+            // 再跳内层IP头
             udp = (struct libnet_udp_hdr *)(pkt_data + 14 + ip_hl +
                     LIBNET_ICMPV4_UNREACH_H + LIBNET_IPV4_H);
 
-            // 验证这确实是我们发出的包
-            if (ip->ip_src.s_addr == kp->src_ip &&
-                ip->ip_dst.s_addr == kp->dst_ip &&
-                ntohs(udp->uh_dport) == kp->port &&
-                ntohs(udp->uh_sport) == SOURCE_PORT) {
-                // 收到ICMP端口不可达，表示端口关闭
+            // 验证
+            if (ip->ip_src.s_addr == worker->src_ip &&
+                ip->ip_dst.s_addr == worker->dst_ip &&
+                ntohs(udp->uh_dport) == dst_port &&
+                ntohs(udp->uh_sport) == src_port) {
                 return PORT_CLOSED;
             }
-            // fall through
+            continue;
 
         default:
             continue;
         }
     }
 
-    // 超时到达，根据扫描类型判断端口状态
-    if (kp->scan_type == SCAN_TCP) {
-        switch (kp->scan_subtype) {
+    // 超时，根据扫描类型判断
+    if (worker->scan_type == SCAN_TCP) {
+        switch (worker->scan_subtype) {
         case SCAN_TCP_SYN:
-            // 半开TCP扫描超时，假设端口关闭
             return PORT_CLOSED_TIMEDOUT;
         case SCAN_TCP_FIN:
         case SCAN_TCP_XMAS:
-            // 隐形TCP扫描超时，假设端口开放
-            // (因为关闭的端口通常会响应RST)
             return PORT_OPEN_TIMEDOUT;
         }
     } else {
-        // UDP扫描超时，假设端口开放
-        // (因为关闭的端口会响应ICMP不可达)
         return PORT_OPEN_TIMEDOUT;
     }
 
-    // 不应到达这里(消除编译器警告)
-    return PORT_CLOSED;
+    return PORT_CLOSED_TIMEDOUT;
+}
+
+// 记录结果
+static void record_result(struct scan_context *ctx, uint16_t port, int status) {
+    pthread_mutex_lock(&ctx->result_mutex);
+    ctx->results[port].status = (uint8_t)status;
+    strncpy(ctx->results[port].status_str, status_to_string(status),
+            sizeof(ctx->results[port].status_str) - 1);
+    ctx->result_count++;
+    pthread_mutex_unlock(&ctx->result_mutex);
+}
+
+// 状态转字符串
+static const char *status_to_string(int status) {
+    switch (status) {
+    case PORT_OPEN:
+        return "open";
+    case PORT_CLOSED:
+        return "closed";
+    case PORT_OPEN_TIMEDOUT:
+        return "open? (timeout)";
+    case PORT_CLOSED_TIMEDOUT:
+        return "closed? (timeout)";
+    default:
+        return "unknown";
+    }
+}
+
+// 比较函数
+static int compare_results(const void *a, const void *b) {
+    const struct port_result *ra = (const struct port_result *)a;
+    const struct port_result *rb = (const struct port_result *)b;
+    return (int)(ra->port - rb->port);
+}
+
+// 聚合并输出结果
+static void aggregate_and_print_results(struct scan_context *ctx) {
+    int i;
+    int open_count = 0;
+    int closed_count = 0;
+    int timeout_count = 0;
+    struct port_result *sorted;
+    int sorted_count = 0;
+
+    printf("\n=== Aggregated Scan Results ===\n\n");
+
+    // 分配临时数组用于排序输出
+    sorted = calloc(MAX_PORTS, sizeof(struct port_result));
+    if (sorted == NULL) {
+        printf("Memory allocation failed for result sorting\n");
+        return;
+    }
+
+    // 统计并收集已扫描的端口
+    for (i = 0; i < MAX_PORTS; i++) {
+        if (ctx->results[i].status != PORT_UNSCANNED) {
+            sorted[sorted_count] = ctx->results[i];
+            sorted_count++;
+
+            switch (ctx->results[i].status) {
+            case PORT_OPEN:
+                open_count++;
+                break;
+            case PORT_CLOSED:
+                closed_count++;
+                break;
+            case PORT_OPEN_TIMEDOUT:
+            case PORT_CLOSED_TIMEDOUT:
+                timeout_count++;
+                break;
+            }
+        }
+    }
+
+    // 按端口号排序
+    qsort(sorted, sorted_count, sizeof(struct port_result), compare_results);
+
+    // 输出开放的端口 (高亮显示)
+    if (open_count > 0) {
+        printf("Open Ports (%d):\n", open_count);
+        printf("------------------------------------------------\n");
+        for (i = 0; i < sorted_count; i++) {
+            if (sorted[i].status == PORT_OPEN) {
+                printf("  %5d/tcp  OPEN\n", sorted[i].port);
+            }
+        }
+        printf("\n");
+    }
+
+    // 输出可能开放的端口
+    int maybe_open = 0;
+    for (i = 0; i < sorted_count; i++) {
+        if (sorted[i].status == PORT_OPEN_TIMEDOUT) {
+            maybe_open++;
+        }
+    }
+    if (maybe_open > 0) {
+        printf("Possibly Open Ports (timeout) (%d):\n", maybe_open);
+        printf("------------------------------------------------\n");
+        for (i = 0; i < sorted_count; i++) {
+            if (sorted[i].status == PORT_OPEN_TIMEDOUT) {
+                printf("  %5d      open? (timeout)\n", sorted[i].port);
+            }
+        }
+        printf("\n");
+    }
+
+    // 输出汇总统计
+    printf("=== Statistics ===\n");
+    printf("Total ports scanned: %d\n", sorted_count);
+    printf("  Open:              %d\n", open_count);
+    printf("  Closed:            %d\n", closed_count);
+    printf("  Timed out:         %d\n", timeout_count);
+
+    free(sorted);
 }
 
 void cleanup(int signo) {
-    loop = 0;
-    printf("Interrupt signal caught...\n");
+    g_stop_flag = 1;
+    if (g_current_ctx) {
+        g_current_ctx->stop = 1;
+    }
+    printf("\nInterrupt signal caught... stopping scan\n");
 }
 
 void usage(char *name) {
     printf("usage: %s [options] target_host port_list\n"
-           "  -h\t\tthis blurb you see right here\n"
-           "  -i device\tspecify a device\n"
-           "  -T timeout\tseconds to wait for a response\n"
-           "  -t scantype\tscan TCP ports "
-           "(1 == TCP SYN, 2 == TCP FIN, 3 == TCP XMAS)\n"
-           "  -u\t\tscan UDP ports\n", name);
+           "  Options:\n"
+           "    -h\t\t\tshow this help message\n"
+           "    -i device\t\tspecify network interface (e.g., eth0)\n"
+           "    -T timeout\t\tseconds to wait for response (default: 2)\n"
+           "    -t scantype\t\tTCP scan type:\n"
+           "    \t\t\t  1 = TCP SYN half-open (default)\n"
+           "    \t\t\t  2 = TCP Stealth FIN\n"
+           "    \t\t\t  3 = TCP Stealth XMAS\n"
+           "    -u\t\t\tUDP port scan\n"
+           "    -N threads\t\tnumber of threads (default: %d, max: %d)\n"
+           "\n"
+           "  Port List Format:\n"
+           "    Single port:    22\n"
+           "    Port range:     1-1000\n"
+           "    Multiple ports: 22,80,443\n"
+           "    Mixed:          21-25,80,443,8080-8090\n"
+           "\n",
+           name, DEFAULT_THREADS, MAX_THREADS);
+}
+
+// 以下是为了保持API兼容的空函数/存根函数
+// (实际多线程版本不使用这些)
+
+int build_packet(struct knock_pack *kp) {
+    // 存根: 多线程版本在线程内部构造包
+    (void)kp;
+    return 0;
+}
+
+int write_packet(struct knock_pack *kp) {
+    // 存根
+    (void)kp;
+    return 0;
+}
+
+int receive_packet(struct knock_pack *kp) {
+    // 存根
+    (void)kp;
+    return PORT_CLOSED;
 }
 
 /* EOF */
